@@ -2089,20 +2089,28 @@ impl ConnectionCore {
         let sending_probe = probe_packet_type
             .is_some_and(|probe| queued_packet_type.is_none() || queued_packet_type == Some(probe));
         let mut reservations = std::mem::take(&mut self.pending_streams);
+        // Pacing credit is only checked here. It is deducted further down, once
+        // a datagram has actually been produced: callers poll until the queue
+        // is empty, and an empty poll must not delay the next real send.
+        let mut pacing_charge = 0_u64;
         let pacing_ready = if sending_probe || pmtu_probe_size.is_some() || ack_only {
             true
         } else if congestion_allowance >= self.config.max_datagram_size as u64 {
-            match self
-                .recovery
-                .pacer_mut()
-                .poll(now, self.config.max_datagram_size as u64)
-            {
+            let datagram_size = self.config.max_datagram_size as u64;
+            match self.recovery.pacer_mut().ready_at(now, datagram_size) {
                 Some(deadline) => {
-                    self.pacing_deadline = Some(deadline);
+                    // Pacing only holds back new stream data. Without any
+                    // scheduled stream there is nothing for a timer to resume.
+                    self.pacing_deadline = if self.stream_send_queue.is_empty() {
+                        None
+                    } else {
+                        Some(deadline)
+                    };
                     false
                 }
                 None => {
                     self.pacing_deadline = None;
+                    pacing_charge = datagram_size;
                     true
                 }
             }
@@ -2198,6 +2206,9 @@ impl ConnectionCore {
         }
         if sending_probe {
             self.pending_probes.pop_front();
+        }
+        if pacing_charge != 0 && !result.datagrams.is_empty() {
+            self.recovery.pacer_mut().consume(pacing_charge);
         }
         for datagram in result.datagrams {
             self.complete_datagram(datagram, send_path, now)?;
@@ -4454,6 +4465,39 @@ mod tests {
         assert!(matches!(
             server.poll_event(),
             Some(ConnectionEvent::StreamData { data, .. }) if data == b" again"
+        ));
+    }
+
+    #[test]
+    fn empty_transmit_polls_do_not_consume_pacing_credit() {
+        let (mut client, mut server) = pair();
+        install_application_pair(&mut client, &mut server);
+        let id = match client
+            .command(ConnectionCommand::OpenStream(
+                StreamDirection::Bidirectional,
+            ))
+            .unwrap()
+        {
+            CommandResult::StreamOpened(id) => id,
+            CommandResult::None => unreachable!(),
+        };
+        let now = Duration::from_millis(1);
+        for round in 0..64 {
+            // Every other round also schedules the stream with nothing to
+            // send, as an empty write does.
+            if round % 2 == 1 {
+                client.send_stream(id, &[], false).unwrap();
+            }
+            assert!(client.poll_transmit(now).unwrap().is_none());
+            assert_eq!(client.pacing_deadline, None);
+        }
+
+        client.send_stream(id, b"request", true).unwrap();
+        let report = transfer(&mut client, &mut server, now);
+        assert_eq!(report.packets, 1);
+        assert!(matches!(
+            server.poll_event(),
+            Some(ConnectionEvent::StreamData { data, .. }) if data == b"request"
         ));
     }
 

@@ -593,13 +593,16 @@ impl Pacer {
         self.last_update = Some(now.max(self.last_update.unwrap_or(now)));
     }
 
-    pub fn poll(&mut self, now: Duration, bytes: u64) -> Option<Duration> {
+    /// Return the time at which `bytes` may be sent, or `None` when they may
+    /// be sent now. Credit is not consumed: a caller that ends up sending
+    /// nothing must not be charged. Use [`Pacer::consume`] once a datagram
+    /// has actually been produced.
+    pub fn ready_at(&mut self, now: Duration, bytes: u64) -> Option<Duration> {
         if bytes == 0 {
             return None;
         }
         self.refill(now);
         if self.tokens >= bytes as f64 {
-            self.tokens -= bytes as f64;
             return None;
         }
         if !self.bytes_per_second.is_finite() || self.bytes_per_second <= 0.0 {
@@ -608,6 +611,11 @@ impl Pacer {
         let wait =
             duration_from_secs_saturating((bytes as f64 - self.tokens) / self.bytes_per_second);
         Some(saturating_add(now, wait.max(Duration::from_micros(1))))
+    }
+
+    /// Deduct credit for a send previously admitted by [`Pacer::ready_at`].
+    pub fn consume(&mut self, bytes: u64) {
+        self.tokens = (self.tokens - bytes as f64).max(0.0);
     }
 }
 
@@ -2072,12 +2080,27 @@ mod tests {
     fn pacer_refills_at_congestion_rate() {
         let mut pacer = Pacer::new(1200);
         pacer.start(Duration::ZERO, 12_000, Duration::from_millis(100));
-        assert_eq!(pacer.poll(Duration::ZERO, 12_000), None);
+        assert_eq!(pacer.ready_at(Duration::ZERO, 12_000), None);
+        pacer.consume(12_000);
         assert_eq!(
-            pacer.poll(Duration::ZERO, 1200),
+            pacer.ready_at(Duration::ZERO, 1200),
             Some(Duration::from_millis(10))
         );
-        assert_eq!(pacer.poll(Duration::from_millis(10), 1200), None);
+        assert_eq!(pacer.ready_at(Duration::from_millis(10), 1200), None);
+    }
+
+    #[test]
+    fn pacer_readiness_check_does_not_consume_credit() {
+        let mut pacer = Pacer::new(1200);
+        pacer.start(Duration::ZERO, 12_000, Duration::from_millis(100));
+        for _ in 0..64 {
+            assert_eq!(pacer.ready_at(Duration::ZERO, 1200), None);
+        }
+        pacer.consume(12_000);
+        assert_eq!(
+            pacer.ready_at(Duration::ZERO, 1200),
+            Some(Duration::from_millis(10))
+        );
     }
 
     #[test]
