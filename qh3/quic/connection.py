@@ -246,7 +246,7 @@ class QuicConnection:
                     )[9]
                 except ValueError:
                     packet_end = datagram_length
-                if packet_end <= offset:
+                if packet_end <= offset:  # Defensive: the parser always advances
                     packet_end = datagram_length
             else:
                 # A short header packet carries no length: it always extends
