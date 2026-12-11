@@ -18,6 +18,7 @@ from .configuration import QuicConfiguration
 from .crypto import CIPHER_SUITES
 from .logger import hexdump
 from .packet import (
+    PACKET_LONG_HEADER,
     QuicErrorCode,
     QuicPacketType,
     QuicTransportParameters,
@@ -227,7 +228,8 @@ class QuicConnection:
             self._version = version
             self._create_core(address, destination_cid, now)
             self._create_tls(remote_source_cid=None)
-        else:
+        elif data and data[0] & PACKET_LONG_HEADER:
+            # Version Negotiation and Retry always use the long header form.
             if self._receive_version_negotiation(data, address, now):
                 return
             if self._receive_retry(data, address, now):
@@ -235,21 +237,27 @@ class QuicConnection:
         # TLS must consume Initial CRYPTO and install keys before a coalesced
         # Handshake packet from the same UDP datagram is processed.
         offset = 0
-        while offset < len(data):
-            try:
-                packet_end = _pull_quic_header(
-                    data, offset, self._configuration.connection_id_length
-                )[9]
-            except ValueError:
-                packet_end = len(data)
-            if packet_end <= offset:
-                packet_end = len(data)
+        datagram_length = len(data)
+        while offset < datagram_length:
+            if data[offset] & PACKET_LONG_HEADER:
+                try:
+                    packet_end = _pull_quic_header(
+                        data, offset, self._configuration.connection_id_length
+                    )[9]
+                except ValueError:
+                    packet_end = datagram_length
+                if packet_end <= offset:
+                    packet_end = datagram_length
+            else:
+                # A short header packet carries no length: it always extends
+                # to the end of the datagram (RFC 9000 section 12.2).
+                packet_end = datagram_length
             report = self._call_core(
                 self._core.receive_datagram,
                 data[offset:packet_end],
                 address,
                 now,
-                len(data),
+                datagram_length,
             )
             if report[2]:
                 self._log_packet(
@@ -277,8 +285,9 @@ class QuicConnection:
                 self.receive_datagram(data, addr, now)
             return
         address = self._normalize_address(addr)
-        for data in datagrams:
-            self._log_datagram("datagrams_received", data)
+        if self._quic_logger is not None:
+            for data in datagrams:
+                self._log_datagram("datagrams_received", data)
         self._call_core(self._core.receive_many_datagrams, datagrams, address, now)
         self._drain_core()
 
@@ -308,10 +317,11 @@ class QuicConnection:
             )
             return
         address = self._normalize_address(addr)
-        for offset in range(0, len(buffer), segment_size):
-            self._log_datagram(
-                "datagrams_received", buffer[offset : offset + segment_size]
-            )
+        if self._quic_logger is not None:
+            for offset in range(0, len(buffer), segment_size):
+                self._log_datagram(
+                    "datagrams_received", buffer[offset : offset + segment_size]
+                )
         self._call_core(
             self._core.receive_gro_buffer, buffer, segment_size, address, now
         )
@@ -325,8 +335,9 @@ class QuicConnection:
             transmit = self._call_core(self._core.poll_transmit, now)
             if transmit is None:
                 break
-            self._log_datagram("datagrams_sent", transmit[0])
-            self._log_packets("packet_sent", transmit[0])
+            if self._quic_logger is not None:
+                self._log_datagram("datagrams_sent", transmit[0])
+                self._log_packets("packet_sent", transmit[0])
             datagrams.append((transmit[0], transmit[1]))
         return datagrams
 

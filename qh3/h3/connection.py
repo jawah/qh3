@@ -725,8 +725,10 @@ class H3Connection:
                 decoder, headers = self._decoder.feed_header(
                     stream_id, frame_data, offset=offset, length=length
                 )
-            self._decoder_bytes_sent += len(decoder)
-            self._quic.send_stream_data(self._local_decoder_stream_id, decoder)
+            # Most field sections produce no decoder instruction at all.
+            if decoder:
+                self._decoder_bytes_sent += len(decoder)
+                self._quic.send_stream_data(self._local_decoder_stream_id, decoder)
         except (DecompressionFailed, DecoderStreamError) as exc:
             raise QpackDecompressionFailed() from exc
         except HeaderTooLarge as exc:
@@ -743,8 +745,10 @@ class H3Connection:
         except EncoderStreamError as exc:
             raise QpackEncoderStreamError() from exc
 
-        self._encoder_bytes_sent += len(encoder)
-        self._quic.send_stream_data(self._local_encoder_stream_id, encoder)
+        # Most field sections produce no encoder instruction at all.
+        if encoder:
+            self._encoder_bytes_sent += len(encoder)
+            self._quic.send_stream_data(self._local_encoder_stream_id, encoder)
         return frame_data
 
     def _get_or_create_stream(self, stream_id: int) -> H3Stream:
