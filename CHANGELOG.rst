@@ -1,3 +1,21 @@
+2.1.1 (2026-12-11)
+==================
+
+**Fixed**
+- Polling a QUIC connection that had nothing to send no longer consumes pacing
+  credit. Repeated empty polls, or empty stream writes, could drain the pacer
+  and delay the next request behind a pacing timer.
+
+**Changed**
+- (Perf) Skip writing to the QPACK encoder and decoder streams when a field
+  section produced no instruction.
+- (Perf) Short header packets are no longer parsed twice on receive, and are no
+  longer probed for Version Negotiation or Retry.
+- (Perf) Avoid the qlog datagram and packet logging calls on the send and
+  receive paths when no QUIC logger is configured.
+- Upgraded aws-lc-rs v1.18.2 to v1.19.0
+- Upgraded rustls v0.23.46 to v0.23.48
+
 2.1.0 (2026-10-25)
 ==================
 
