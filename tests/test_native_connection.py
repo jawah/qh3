@@ -752,6 +752,50 @@ def test_native_facade_uses_batch_and_gro_core_entrypoints_after_handshake() -> 
     assert core.gro == (b"aaabbb", 3, SERVER_ADDR, 2.0)
 
 
+def test_native_qlog_batch_and_gro_receive_log_each_datagram() -> None:
+    client, server = make_pair()
+    server.configuration.quic_logger = QuicLogger()
+    server = QuicConnection(
+        configuration=server.configuration,
+        original_destination_connection_id=client.original_destination_connection_id,
+    )
+    trace = server._quic_logger
+    assert trace is not None
+    _, _, now = handshake(client, server)
+
+    def received_lengths() -> list[int]:
+        return [
+            event["data"]["raw"][0]["payload_length"]
+            for event in trace.to_dict()["events"]
+            if event["name"] == "transport:datagrams_received"
+        ]
+
+    # Batch receive: one qlog event per datagram.
+    client.send_stream_data(0, b"b" * 3000, end_stream=True)
+    batch = [data for data, _ in client.datagrams_to_send(now)]
+    assert len(batch) > 1
+    logged = len(received_lengths())
+    server.receive_many_datagrams(batch, CLIENT_ADDR, now)
+    assert received_lengths()[logged:] == [len(data) for data in batch]
+
+    # GRO receive: one qlog event per segment. A full datagram followed by a
+    # shorter one is a valid GRO buffer (full ones may differ by a byte).
+    client.send_stream_data(4, b"g" * 2000, end_stream=True)
+    segments = [data for data, _ in client.datagrams_to_send(now)]
+    assert len(segments) == 2
+    segment_size = len(segments[0])
+    assert len(segments[1]) < segment_size
+    logged = len(received_lengths())
+    server.receive_gro_buffer(b"".join(segments), segment_size, CLIENT_ADDR, now)
+    assert received_lengths()[logged:] == [len(data) for data in segments]
+
+    received = {}
+    for event in drain_events(server):
+        if isinstance(event, events.StreamDataReceived):
+            received[event.stream_id] = received.get(event.stream_id, b"") + event.data
+    assert received == {0: b"b" * 3000, 4: b"g" * 2000}
+
+
 def test_native_client_retains_new_token() -> None:
     client, _ = make_pair()
 

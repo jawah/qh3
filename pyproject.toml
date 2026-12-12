@@ -42,6 +42,10 @@ dynamic = [
 [tool.maturin]
 features = ["extension-module"]
 module-name = "qh3._hazmat"
+# Training workload for `maturin build --release --pgo` (maturin 1.13+).
+# Opt-in: nothing changes unless --pgo is passed. Requires llvm-profdata
+# (`rustup component add llvm-tools`).
+pgo-command = "python tools/pgo_workload.py"
 
 [tool.maturin.sbom]
 # Generate a CycloneDX SBOM for the Rust dependency tree.
