@@ -4,6 +4,7 @@
 //! create a description of work.  Pending state changes in `commit_*`, after the
 //! packet containing the frame has been committed.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -84,9 +85,10 @@ impl fmt::Display for StreamError {
 impl std::error::Error for StreamError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReceiveEvent {
+pub struct ReceiveEvent<'a> {
     pub stream_id: StreamId,
-    pub data: Vec<u8>,
+    /// Borrowed from the packet for in-order data, owned when reassembled.
+    pub data: Cow<'a, [u8]>,
     pub end_stream: bool,
 }
 
@@ -168,12 +170,12 @@ impl RecvStream {
         self.max_data = self.max_data.max(limit.min(MAX_STREAM_OFFSET));
     }
 
-    pub fn receive(
+    pub fn receive<'a>(
         &mut self,
         offset: u64,
-        data: &[u8],
+        data: &'a [u8],
         fin: bool,
-    ) -> Result<Option<ReceiveEvent>, StreamError> {
+    ) -> Result<Option<ReceiveEvent<'a>>, StreamError> {
         if self.finished && !self.reset && self.final_size.is_none() {
             return Err(StreamError::StreamState("stream is not readable"));
         }
@@ -190,8 +192,8 @@ impl RecvStream {
             });
         }
 
-        // The common in-order case needs one owned event buffer, not a
-        // temporary BTreeMap chunk followed by a second copy for delivery.
+        // The common in-order case is delivered straight from the packet: no
+        // BTreeMap chunk, and no copy until the event queue takes the bytes.
         if offset == self.read_offset && self.chunks.is_empty() && !self.reset {
             if data.len() > self.max_buffered {
                 return Err(StreamError::ReassemblyLimit {
@@ -214,7 +216,7 @@ impl RecvStream {
             } else {
                 Ok(Some(ReceiveEvent {
                     stream_id: self.stream_id,
-                    data: data.to_vec(),
+                    data: Cow::Borrowed(data),
                     end_stream,
                 }))
             };
@@ -305,7 +307,7 @@ impl RecvStream {
         } else {
             Ok(Some(ReceiveEvent {
                 stream_id: self.stream_id,
-                data: contiguous,
+                data: Cow::Owned(contiguous),
                 end_stream,
             }))
         }
@@ -1192,7 +1194,9 @@ mod tests {
     fn receive_in_order_and_fin() {
         let mut recv = receiver();
         let event = recv.receive(0, b"hello", true).unwrap().unwrap();
-        assert_eq!(event.data, b"hello");
+        assert_eq!(&*event.data, b"hello");
+        // In-order data is not copied out of the packet.
+        assert!(matches!(event.data, Cow::Borrowed(_)));
         assert!(event.end_stream);
         assert!(recv.is_finished());
     }
@@ -1202,11 +1206,11 @@ mod tests {
         let mut recv = receiver();
         assert_eq!(recv.receive(8, b"", true).unwrap(), None);
         let first = recv.receive(0, b"abcd", false).unwrap().unwrap();
-        assert_eq!(first.data, b"abcd");
+        assert_eq!(&*first.data, b"abcd");
         assert!(!first.end_stream);
         assert_eq!(recv.buffered_len(), 0);
         let last = recv.receive(4, b"efgh", false).unwrap().unwrap();
-        assert_eq!(last.data, b"efgh");
+        assert_eq!(&*last.data, b"efgh");
         assert!(last.end_stream);
         assert_eq!(recv.receive(8, b"", true).unwrap(), None);
         assert_eq!(recv.receive(0, b"abcdefgh", true).unwrap(), None);
@@ -1228,7 +1232,7 @@ mod tests {
         assert_eq!(recv.final_size(), None);
         assert_eq!(recv.buffered_len(), 0);
         let event = recv.receive(0, b"yes", true).unwrap().unwrap();
-        assert_eq!(event.data, b"yes");
+        assert_eq!(&*event.data, b"yes");
         assert!(event.end_stream);
     }
 
@@ -1237,7 +1241,7 @@ mod tests {
         let mut recv = receiver();
         assert_eq!(recv.receive(5, b"world", true).unwrap(), None);
         let event = recv.receive(0, b"hello", false).unwrap().unwrap();
-        assert_eq!(event.data, b"helloworld");
+        assert_eq!(&*event.data, b"helloworld");
         assert!(event.end_stream);
         assert_eq!(recv.buffered_len(), 0);
     }
@@ -1264,7 +1268,7 @@ mod tests {
                     )
                     .unwrap()
                 {
-                    data.extend(event.data);
+                    data.extend_from_slice(&event.data);
                     fins += usize::from(event.end_stream);
                 }
             }
@@ -1282,7 +1286,7 @@ mod tests {
         recv.receive(2, b"CDE", false).unwrap();
         assert_eq!(recv.buffered_len(), 4);
         let event = recv.receive(0, b"abc", false).unwrap().unwrap();
-        assert_eq!(event.data, b"abCdef");
+        assert_eq!(&*event.data, b"abCdef");
         assert_eq!(recv.receive(0, b"abcdef", false).unwrap(), None);
     }
 

@@ -223,4 +223,24 @@ impl QpackDecoder {
             )),
         }
     }
+
+    /// Abandon a stream (RFC 9204 2.2.2.2) and discard any pending header block.
+    ///
+    /// Returns the bytes to write on the local QPACK decoder stream, possibly
+    /// empty. A pending Section Acknowledgment precedes the Stream Cancellation.
+    pub fn cancel_stream<'a>(
+        &mut self,
+        py: Python<'a>,
+        stream_id: u64,
+    ) -> PyResult<Bound<'a, PyBytes>> {
+        let res = py.detach(|| self.decoder.cancel_stream(StreamId::new(stream_id)));
+
+        match res {
+            Ok(instructions) => Ok(PyBytes::new(py, &instructions)),
+            Err(error) if error.kind() == DecoderErrorKind::InvalidStreamId => Err(
+                PyValueError::new_err("stream id exceeds the QUIC 62-bit range"),
+            ),
+            Err(_) => Err(DecoderStreamError::new_err("failed to cancel QPACK stream")),
+        }
+    }
 }

@@ -75,17 +75,39 @@ impl fmt::Display for CryptoError {
 
 impl Error for CryptoError {}
 
+/// Header fields recovered by header protection removal. The unprotected
+/// header bytes themselves are written to [`PacketBuffers`].
 pub struct UnprotectedHeader {
-    pub header: Vec<u8>,
     pub packet_number: u64,
     pub key_phase: u8,
 }
 
+/// A decrypted packet, borrowed from the [`PacketBuffers`] it was written to.
 #[derive(Debug)]
-pub struct DecryptedPacket {
-    pub header: Vec<u8>,
-    pub payload: Vec<u8>,
+pub struct DecryptedPacket<'a> {
+    pub header: &'a [u8],
+    pub payload: &'a [u8],
     pub packet_number: u64,
+}
+
+/// Receive-side storage reused across packets, so that steady-state packet
+/// decryption allocates nothing. Each packet overwrites the previous one.
+#[derive(Default)]
+pub struct PacketBuffers {
+    header: Vec<u8>,
+    // Only grows; `payload_len` marks the current plaintext.
+    payload: Vec<u8>,
+    payload_len: usize,
+}
+
+impl PacketBuffers {
+    fn packet(&self, packet_number: u64) -> DecryptedPacket<'_> {
+        DecryptedPacket {
+            header: &self.header,
+            payload: &self.payload[..self.payload_len],
+            packet_number,
+        }
+    }
 }
 
 /// AEAD and header-protection material for one traffic direction and epoch.
@@ -199,11 +221,13 @@ impl PacketKey {
         Ok(next)
     }
 
+    /// Removes header protection, writing the unprotected header to `header`.
     pub fn remove_header(
         &self,
         packet: &[u8],
         packet_number_offset: usize,
         expected_packet_number: u64,
+        header: &mut Vec<u8>,
     ) -> Result<UnprotectedHeader, CryptoError> {
         let sample_offset = packet_number_offset
             .checked_add(MAX_PACKET_NUMBER_LEN)
@@ -234,7 +258,8 @@ impl PacketKey {
             .ok_or(CryptoError::PacketTooShort)?;
 
         let mut truncated = 0_u64;
-        let mut header = packet[..header_len].to_vec();
+        header.clear();
+        header.extend_from_slice(&packet[..header_len]);
         header[0] = unmasked_first;
         for (index, byte) in protected_number.iter().enumerate() {
             let plain = *byte ^ mask[index + 1];
@@ -243,7 +268,6 @@ impl PacketKey {
         }
 
         Ok(UnprotectedHeader {
-            header,
             packet_number: decode_packet_number_internal(
                 truncated,
                 (packet_number_len * 8) as u8,
@@ -257,47 +281,54 @@ impl PacketKey {
         })
     }
 
+    /// Authenticates and decrypts `ciphertext` into the front of `out`, and
+    /// returns the plaintext length.
+    ///
+    /// Opening out of place reads the borrowed datagram directly, so no copy
+    /// of the ciphertext is made first. `out` only ever grows.
     pub fn decrypt_payload(
         &self,
         ciphertext: &[u8],
         header: &[u8],
         packet_number: u64,
-    ) -> Result<Vec<u8>, CryptoError> {
+        out: &mut Vec<u8>,
+    ) -> Result<usize, CryptoError> {
         let plaintext_len = ciphertext
             .len()
             .checked_sub(self.tag_len())
             .ok_or(CryptoError::PacketTooShort)?;
-        let mut payload = ciphertext.to_vec();
+        let (encrypted, tag) = ciphertext.split_at(plaintext_len);
+        if out.len() < plaintext_len {
+            out.resize(plaintext_len, 0);
+        }
         self.key
-            .open_in_place(
+            .open_separate_gather(
                 Nonce::assume_unique_for_key(QuicNonce::new(&self.iv, packet_number).0),
                 Aad::from(header),
-                &mut payload,
+                encrypted,
+                tag,
+                &mut out[..plaintext_len],
             )
             .map_err(|_| CryptoError::Decrypt)?;
-        payload.truncate(plaintext_len);
-        Ok(payload)
+        Ok(plaintext_len)
     }
 
     #[cfg(test)]
-    pub fn decrypt_packet(
+    pub fn decrypt_packet<'b>(
         &self,
         packet: &[u8],
         packet_number_offset: usize,
         expected_packet_number: u64,
-    ) -> Result<DecryptedPacket, CryptoError> {
-        let unprotected =
-            self.remove_header(packet, packet_number_offset, expected_packet_number)?;
-        let ciphertext = packet
-            .get(unprotected.header.len()..)
-            .ok_or(CryptoError::PacketTooShort)?;
-        let payload =
-            self.decrypt_payload(ciphertext, &unprotected.header, unprotected.packet_number)?;
-        Ok(DecryptedPacket {
-            header: unprotected.header,
-            payload,
-            packet_number: unprotected.packet_number,
-        })
+        buffers: &'b mut PacketBuffers,
+    ) -> Result<DecryptedPacket<'b>, CryptoError> {
+        let unprotected = self.remove_header(
+            packet,
+            packet_number_offset,
+            expected_packet_number,
+            &mut buffers.header,
+        )?;
+        decrypt_unprotected(self, packet, unprotected.packet_number, buffers)?;
+        Ok(buffers.packet(unprotected.packet_number))
     }
 
     pub fn protect_packet(
@@ -376,13 +407,14 @@ pub trait PacketCrypto {
         header_len: usize,
         packet_number: u64,
     ) -> Result<Vec<u8>, CryptoError>;
-    fn decrypt(
+    fn decrypt<'b>(
         &mut self,
         epoch: Epoch,
         packet: &[u8],
         packet_number_offset: usize,
         expected_packet_number: u64,
-    ) -> Result<DecryptedPacket, CryptoError>;
+        buffers: &'b mut PacketBuffers,
+    ) -> Result<DecryptedPacket<'b>, CryptoError>;
 }
 
 #[derive(Default)]
@@ -519,30 +551,36 @@ impl CryptoState {
         }
     }
 
-    pub fn decrypt_one_rtt(
+    pub fn decrypt_one_rtt<'b>(
         &mut self,
         packet: &[u8],
         packet_number_offset: usize,
         expected_packet_number: u64,
         now: Duration,
         retention: Duration,
-    ) -> Result<DecryptedPacket, CryptoError> {
+        buffers: &'b mut PacketBuffers,
+    ) -> Result<DecryptedPacket<'b>, CryptoError> {
         self.expire_previous_receive(now);
         let keys = &mut self.one_rtt;
         let current = keys
             .receive
             .as_ref()
             .ok_or(CryptoError::MissingKey(Epoch::OneRtt))?;
-        let unprotected =
-            current.remove_header(packet, packet_number_offset, expected_packet_number)?;
+        let unprotected = current.remove_header(
+            packet,
+            packet_number_offset,
+            expected_packet_number,
+            &mut buffers.header,
+        )?;
+        let packet_number = unprotected.packet_number;
 
         if unprotected.key_phase == current.key_phase() {
-            let decrypted = decrypt_unprotected(current, packet, &unprotected)?;
-            keys.receive_largest =
-                Some(keys.receive_largest.map_or(decrypted.packet_number, |pn| {
-                    pn.max(decrypted.packet_number)
-                }));
-            return Ok(decrypted);
+            decrypt_unprotected(current, packet, packet_number, buffers)?;
+            keys.receive_largest = Some(
+                keys.receive_largest
+                    .map_or(packet_number, |pn| pn.max(packet_number)),
+            );
+            return Ok(buffers.packet(packet_number));
         }
 
         if let Some(previous) = keys
@@ -550,19 +588,19 @@ impl CryptoState {
             .as_ref()
             .filter(|key| key.key_phase() == unprotected.key_phase)
         {
-            if let Ok(decrypted) = decrypt_unprotected(previous, packet, &unprotected) {
-                return Ok(decrypted);
+            if decrypt_unprotected(previous, packet, packet_number, buffers).is_ok() {
+                return Ok(buffers.packet(packet_number));
             }
         }
         if keys
             .receive_largest
-            .is_some_and(|largest| unprotected.packet_number <= largest)
+            .is_some_and(|largest| packet_number <= largest)
         {
             return Err(CryptoError::InvalidKeyPhase);
         }
 
         let next_receive = current.next_key_phase()?;
-        let decrypted = decrypt_unprotected(&next_receive, packet, &unprotected)?;
+        decrypt_unprotected(&next_receive, packet, packet_number, buffers)?;
         let old_phase = current.key_phase();
         let next_phase = next_receive.key_phase();
         let next_send = match keys.send.as_ref() {
@@ -578,8 +616,8 @@ impl CryptoState {
         }
         keys.previous_receive = keys.receive.replace(next_receive);
         keys.previous_receive_expires_at = Some(add_duration(now, retention));
-        keys.receive_largest = Some(decrypted.packet_number);
-        Ok(decrypted)
+        keys.receive_largest = Some(packet_number);
+        Ok(buffers.packet(packet_number))
     }
 
     fn epoch(&self, epoch: Epoch) -> &EpochKeys {
@@ -621,20 +659,25 @@ impl PacketCrypto for CryptoState {
         Ok(protected)
     }
 
-    fn decrypt(
+    fn decrypt<'b>(
         &mut self,
         epoch: Epoch,
         packet: &[u8],
         packet_number_offset: usize,
         expected_packet_number: u64,
-    ) -> Result<DecryptedPacket, CryptoError> {
+        buffers: &'b mut PacketBuffers,
+    ) -> Result<DecryptedPacket<'b>, CryptoError> {
         let keys = self.epoch(epoch);
         let current = keys
             .receive
             .as_ref()
             .ok_or(CryptoError::MissingKey(epoch))?;
-        let unprotected =
-            current.remove_header(packet, packet_number_offset, expected_packet_number)?;
+        let unprotected = current.remove_header(
+            packet,
+            packet_number_offset,
+            expected_packet_number,
+            &mut buffers.header,
+        )?;
         let key = if epoch == Epoch::OneRtt && unprotected.key_phase != current.key_phase() {
             keys.previous_receive
                 .as_ref()
@@ -643,34 +686,30 @@ impl PacketCrypto for CryptoState {
         } else {
             current
         };
-        let ciphertext = packet
-            .get(unprotected.header.len()..)
-            .ok_or(CryptoError::PacketTooShort)?;
-        let payload =
-            key.decrypt_payload(ciphertext, &unprotected.header, unprotected.packet_number)?;
-        Ok(DecryptedPacket {
-            header: unprotected.header,
-            payload,
-            packet_number: unprotected.packet_number,
-        })
+        decrypt_unprotected(key, packet, unprotected.packet_number, buffers)?;
+        Ok(buffers.packet(unprotected.packet_number))
     }
 }
 
+/// Decrypts the payload that follows the header already in `buffers`.
 fn decrypt_unprotected(
     key: &PacketKey,
     packet: &[u8],
-    unprotected: &UnprotectedHeader,
-) -> Result<DecryptedPacket, CryptoError> {
+    packet_number: u64,
+    buffers: &mut PacketBuffers,
+) -> Result<(), CryptoError> {
+    // A failed attempt must never expose the previous packet's plaintext.
+    buffers.payload_len = 0;
     let ciphertext = packet
-        .get(unprotected.header.len()..)
+        .get(buffers.header.len()..)
         .ok_or(CryptoError::PacketTooShort)?;
-    let payload =
-        key.decrypt_payload(ciphertext, &unprotected.header, unprotected.packet_number)?;
-    Ok(DecryptedPacket {
-        header: unprotected.header.clone(),
-        payload,
-        packet_number: unprotected.packet_number,
-    })
+    buffers.payload_len = key.decrypt_payload(
+        ciphertext,
+        &buffers.header,
+        packet_number,
+        &mut buffers.payload,
+    )?;
+    Ok(())
 }
 
 fn add_duration(now: Duration, duration: Duration) -> Duration {
@@ -887,14 +926,19 @@ mod tests {
             .protect_packet(plaintext, header.len(), 0x1234)
             .unwrap();
         assert_eq!(packet.as_ptr(), allocation);
-        let decrypted = receiver.decrypt_packet(&packet, 3, 0x1234).unwrap();
+        let mut buffers = PacketBuffers::default();
+        let decrypted = receiver
+            .decrypt_packet(&packet, 3, 0x1234, &mut buffers)
+            .unwrap();
         assert_eq!(decrypted.header, header);
         assert_eq!(decrypted.payload, payload);
         assert_eq!(decrypted.packet_number, 0x1234);
         assert_eq!(receiver.key_phase(), 1);
 
         assert_eq!(
-            receiver.decrypt_packet(&[], usize::MAX, 0).unwrap_err(),
+            receiver
+                .decrypt_packet(&[], usize::MAX, 0, &mut buffers)
+                .unwrap_err(),
             CryptoError::LengthOverflow
         );
         assert_eq!(
@@ -928,14 +972,26 @@ mod tests {
         let new_packet = protect(&new_sender, &new_header, &[1; 8], 2);
         assert_eq!(
             state
-                .decrypt(Epoch::OneRtt, &old_packet, 2, 1)
+                .decrypt(
+                    Epoch::OneRtt,
+                    &old_packet,
+                    2,
+                    1,
+                    &mut PacketBuffers::default()
+                )
                 .unwrap()
                 .payload,
             &[0; 8]
         );
         assert_eq!(
             state
-                .decrypt(Epoch::OneRtt, &new_packet, 2, 2)
+                .decrypt(
+                    Epoch::OneRtt,
+                    &new_packet,
+                    2,
+                    2,
+                    &mut PacketBuffers::default()
+                )
                 .unwrap()
                 .payload,
             &[1; 8]
@@ -1019,8 +1075,16 @@ mod tests {
                 .unwrap();
             let header = [0x44, 0xaa, 0x01];
             let packet = protect(sender.one_rtt.send.as_ref().unwrap(), &header, &[1; 8], 1);
+            let mut buffers = PacketBuffers::default();
             let decrypted = receiver
-                .decrypt_one_rtt(&packet, 2, 1, Duration::ZERO, Duration::from_secs(3))
+                .decrypt_one_rtt(
+                    &packet,
+                    2,
+                    1,
+                    Duration::ZERO,
+                    Duration::from_secs(3),
+                    &mut buffers,
+                )
                 .unwrap();
             assert_eq!(decrypted.payload, &[1; 8]);
             assert_eq!(receiver.receive_key_phase(), Some(1));
@@ -1073,6 +1137,7 @@ mod tests {
                     2,
                     Duration::from_secs(3),
                     Duration::from_secs(3),
+                    &mut PacketBuffers::default(),
                 )
                 .unwrap()
                 .payload,
@@ -1086,7 +1151,39 @@ mod tests {
                 2,
                 Duration::from_secs(4),
                 Duration::from_secs(3),
+                &mut PacketBuffers::default(),
             )
             .is_err());
+    }
+
+    #[test]
+    fn reused_buffers_hold_only_the_latest_packet() {
+        let key = PacketKey::new(
+            AeadAlgorithm::Aes128Gcm,
+            HeaderProtectionAlgorithm::Aes128,
+            &[1; 16],
+            &[2; NONCE_LEN],
+            &[3; 16],
+            0,
+        )
+        .unwrap();
+        let large = protect(&key, &[0x40, 0xaa, 0x01], &[7; 64], 1);
+        let small = protect(&key, &[0x40, 0xaa, 0x02], &[9; 8], 2);
+        let mut buffers = PacketBuffers::default();
+
+        let decrypted = key.decrypt_packet(&large, 2, 1, &mut buffers).unwrap();
+        assert_eq!(decrypted.payload, &[7; 64]);
+        let decrypted = key.decrypt_packet(&small, 2, 2, &mut buffers).unwrap();
+        assert_eq!(decrypted.header, [0x40, 0xaa, 0x02]);
+        assert_eq!(decrypted.payload, &[9; 8]);
+
+        // A failed authentication leaves nothing readable behind.
+        let mut forged = small.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            key.decrypt_packet(&forged, 2, 2, &mut buffers).unwrap_err(),
+            CryptoError::Decrypt
+        );
+        assert_eq!(buffers.packet(2).payload, &[] as &[u8]);
     }
 }

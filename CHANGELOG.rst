@@ -1,3 +1,17 @@
+2.1.2 (2026-12-13)
+==================
+
+**Fixed**
+- QPack encoder no longer fail with large header blocks. (#175)
+- Proper cancellation exposed from ``H3Connection``.
+
+**Changed**
+- Improve overall performance of the library by avoiding copies that can be avoided in cascade thanks to aws-lc-rs
+  out-of-place call 'open_separate_gather'.
+- Upgraded ls-qpack to v2.7.1 through ls-qpack-rs 0.3.4
+- Upgraded aws-lc-rs v1.19.0 to v1.20.0
+- Upgraded rustls v0.23.48 to v0.23.49
+
 2.1.1 (2026-12-11)
 ==================
 

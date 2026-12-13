@@ -37,6 +37,7 @@ class QpackDecoder:
     def resume_header(
         self, stream_id: int
     ) -> tuple[bytes, list[tuple[bytes, bytes]]]: ...
+    def cancel_stream(self, stream_id: int) -> bytes: ...
 
 class QpackEncoder:
     def apply_settings(
