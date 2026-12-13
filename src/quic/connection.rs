@@ -4,6 +4,7 @@
 //! builder components. It deliberately has no TLS or Python dependency. CRYPTO
 //! input is delivered to the embedding TLS implementation as an event.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
@@ -12,7 +13,9 @@ use std::time::Duration;
 
 use rand::RngCore;
 
-use super::crypto::{derive_initial_keys, CryptoError, CryptoState, PacketCrypto, PacketKey};
+use super::crypto::{
+    derive_initial_keys, CryptoError, CryptoState, PacketBuffers, PacketCrypto, PacketKey,
+};
 use super::packet_builder::{
     BuildError, BuilderConfig, BuiltDatagram, FrameAction, PacketBuilder, PacketRequest,
     QueuedFrame,
@@ -399,6 +402,7 @@ pub struct ConnectionCore {
     received_client_initial: bool,
     received_authenticated_packet: bool,
     initial_mtu_fallback: bool,
+    packet_buffers: PacketBuffers,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -552,6 +556,7 @@ impl ConnectionCore {
             received_client_initial: false,
             received_authenticated_packet: false,
             initial_mtu_fallback: false,
+            packet_buffers: PacketBuffers::default(),
         })
     }
 
@@ -991,6 +996,22 @@ impl ConnectionCore {
         meta: ReceiveMeta,
         report: &mut ReceiveReport,
     ) -> Result<(), ConnectionCoreError> {
+        // Lend the decryption buffers out so that frames can borrow the
+        // plaintext while they mutate the connection.
+        let mut buffers = std::mem::take(&mut self.packet_buffers);
+        let result = self.receive_packets(bytes, datagram_size, meta, report, &mut buffers);
+        self.packet_buffers = buffers;
+        result
+    }
+
+    fn receive_packets(
+        &mut self,
+        bytes: &[u8],
+        datagram_size: usize,
+        meta: ReceiveMeta,
+        report: &mut ReceiveReport,
+        buffers: &mut PacketBuffers,
+    ) -> Result<(), ConnectionCoreError> {
         if matches!(
             self.state,
             ConnectionState::Draining | ConnectionState::Terminated
@@ -1130,9 +1151,11 @@ impl ConnectionCore {
                             expected,
                             meta.now,
                             mul_duration(self.recovery.probe_timeout(), 3),
+                            buffers,
                         )
                     } else {
-                        self.crypto.decrypt(epoch, packet, pn_offset, expected)
+                        self.crypto
+                            .decrypt(epoch, packet, pn_offset, expected, buffers)
                     } {
                         Ok(packet) => packet,
                         Err(CryptoError::MissingKey(_))
@@ -1266,7 +1289,7 @@ impl ConnectionCore {
                         && packet_type == PacketType::Initial
                         && !self.received_client_initial;
                     let decoded =
-                        match decode_frames(&decrypted.payload, epoch, crypto_frame_required) {
+                        match decode_frames(decrypted.payload, epoch, crypto_frame_required) {
                             Ok(decoded) => decoded,
                             Err(error) => {
                                 let connection_error = error.connection_error.clone();
@@ -1292,7 +1315,7 @@ impl ConnectionCore {
                         epoch,
                         path_id,
                         self.local_cids.sequence_for_cid(&packet_destination_cid),
-                        &decrypted.payload,
+                        decrypted.payload,
                         decoded.frames,
                         meta.now,
                     ) {
@@ -2794,17 +2817,26 @@ impl ConnectionCore {
         }
     }
 
-    fn push_stream_data_event(&mut self, stream_id: StreamId, data: Vec<u8>, fin: bool) {
+    fn push_stream_data_event(&mut self, stream_id: StreamId, data: Cow<'_, [u8]>, fin: bool) {
         if let Some(ConnectionEvent::StreamData {
             stream_id: queued_stream,
             data: queued_data,
             fin: queued_fin,
         }) = self.events.back_mut()
         {
-            if *queued_stream == stream_id
-                && !*queued_fin
-                && queued_data.len().saturating_add(data.len()) <= MAX_STREAM_EVENT_SIZE
-            {
+            let merged_len = queued_data.len().saturating_add(data.len());
+            if *queued_stream == stream_id && !*queued_fin && merged_len <= MAX_STREAM_EVENT_SIZE {
+                if merged_len > queued_data.capacity() {
+                    // Bulk receive appends about one packet at a time. Growing
+                    // 4x instead of Vec's 2x halves the realloc + memmove
+                    // rounds before the cap, and the spare capacity stays
+                    // proportional to the queued data.
+                    let target = queued_data
+                        .len()
+                        .saturating_mul(4)
+                        .clamp(merged_len, MAX_STREAM_EVENT_SIZE);
+                    queued_data.reserve_exact(target - queued_data.len());
+                }
                 queued_data.extend_from_slice(&data);
                 *queued_fin = fin;
                 return;
@@ -2812,7 +2844,7 @@ impl ConnectionCore {
         }
         self.events.push_back(ConnectionEvent::StreamData {
             stream_id,
-            data,
+            data: data.into_owned(),
             fin,
         });
     }
@@ -4916,8 +4948,8 @@ mod tests {
     fn consecutive_stream_events_are_coalesced_without_reordering() {
         let (mut client, _) = pair();
         let stream = StreamId::new(0).unwrap();
-        client.push_stream_data_event(stream, b"one".to_vec(), false);
-        client.push_stream_data_event(stream, b"two".to_vec(), true);
+        client.push_stream_data_event(stream, Cow::Borrowed(b"one"), false);
+        client.push_stream_data_event(stream, Cow::Owned(b"two".to_vec()), true);
         assert_eq!(
             client.poll_event(),
             Some(ConnectionEvent::StreamData {
@@ -4928,8 +4960,30 @@ mod tests {
         );
         assert!(!client.has_events());
 
-        client.push_stream_data_event(stream, vec![0; MAX_STREAM_EVENT_SIZE], false);
-        client.push_stream_data_event(stream, vec![1], false);
+        client.push_stream_data_event(stream, Cow::Owned(vec![0; MAX_STREAM_EVENT_SIZE]), false);
+        client.push_stream_data_event(stream, Cow::Borrowed(&[1]), false);
+        assert_eq!(client.events.len(), 2);
+    }
+
+    #[test]
+    fn coalesced_stream_event_growth_stays_within_the_event_cap() {
+        let (mut client, _) = pair();
+        let stream = StreamId::new(0).unwrap();
+        let packet: Vec<u8> = (0..1_200).map(|i| i as u8).collect();
+        let mut expected = Vec::new();
+        while expected.len() + packet.len() <= MAX_STREAM_EVENT_SIZE {
+            client.push_stream_data_event(stream, Cow::Borrowed(&packet), false);
+            expected.extend_from_slice(&packet);
+        }
+        assert_eq!(client.events.len(), 1);
+        let Some(ConnectionEvent::StreamData { data, .. }) = client.events.back() else {
+            panic!("expected a stream data event");
+        };
+        assert_eq!(data, &expected);
+        assert!(data.capacity() <= MAX_STREAM_EVENT_SIZE);
+
+        // The next packet would exceed the cap, so it starts a new event.
+        client.push_stream_data_event(stream, Cow::Borrowed(&packet), false);
         assert_eq!(client.events.len(), 2);
     }
 }
