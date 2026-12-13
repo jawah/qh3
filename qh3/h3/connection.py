@@ -415,8 +415,54 @@ class H3Connection:
         self._sent_settings: dict[int, int] | None = None
 
         self._blocked_stream_map: dict[int, H3Stream] = {}
+        # Streams abandoned with cancel_stream() whose peer may still deliver
+        # data. Kept until the peer's RESET_STREAM or FIN arrives.
+        self._cancelled_streams: set[int] = set()
 
         self._init_connection()
+
+    def cancel_stream(
+        self, stream_id: int, error_code: int = ErrorCode.H3_REQUEST_CANCELLED
+    ) -> None:
+        """
+        Abandon a request or push stream.
+
+        Resets the sending side, dropping data still queued even after its end
+        of stream, and stops the receiving side of the stream with `error_code`
+        (RFC 9114 4.1.1). Then tells the peer's QPACK encoder that no further
+        field section will be processed on it (RFC 9204 2.2.2.2). From then on,
+        no event is reported for the stream and data the peer still sends on
+        it is discarded.
+
+        Prefer this over calling `reset_stream()` / `stop_stream()` on the
+        QUIC connection, which leave the stream's QPACK state behind.
+
+        Has no effect on a stream this connection does not track, either
+        because it was never used or because it already completed.
+
+        :param stream_id: The stream ID.
+        :param error_code: The application error code to send to the peer.
+        """
+        if self._is_critical_stream(stream_id):
+            raise ValueError(f"Critical stream {stream_id} cannot be cancelled")
+        stream = self._stream.get(stream_id)
+        if stream is None:
+            return
+
+        # A request or response sent in full may still be queued or in flight:
+        # reset it all the same. A stream done both ways is left alone: there
+        # is nothing left to stop and QUIC may have retired it already.
+        has_sending_side = not stream_is_unidirectional(stream_id) or (
+            stream_is_client_initiated(stream_id) == self._is_client
+        )
+        if has_sending_side and not (stream.sending_ended and stream.receiving_ended):
+            self._quic.reset_stream(stream_id, error_code)
+        if not stream.receiving_ended:
+            self._quic.stop_stream(stream_id, error_code)
+            self._cancelled_streams.add(stream_id)
+        self._abandon_field_sections(stream_id, stream)
+        del self._stream[stream_id]
+        self._blocked_stream_map.pop(stream_id, None)
 
     def create_webtransport_stream(
         self, session_id: int, is_unidirectional: bool = False
@@ -498,15 +544,22 @@ class H3Connection:
         if self._is_critical_stream(stream_id):
             raise ClosedCriticalStream(f"Critical stream {stream_id} reset by peer")
 
+        if stream_id in self._cancelled_streams:
+            # The peer acknowledges our cancel_stream(), nothing to report.
+            self._cancelled_streams.discard(stream_id)
+            return []
+
         stream = self._stream.get(stream_id)
+        self._abandon_field_sections(stream_id, stream)
         if stream is None:
             return [H3StreamReset(stream_id=stream_id, error_code=error_code)]
 
-        # Drop the stream so it cannot accumulate further state and so any
-        # future cleanup (e.g. waiting on receiving_ended) is satisfied.
-        # Note: RFC 9204 2.2.2.2 Stream Cancellation is OPTIONAL and is
-        # only useful when the encoder uses the dynamic table; we omit it.
+        # Drop the receiving state so the stream can be cleaned up once our
+        # sending side is done too. A blocked header block is gone for good.
         stream.receiving_ended = True
+        stream.blocked = False
+        stream.blocked_frame_size = None
+        stream.buffer.clear()
         if stream.is_ended():
             self._stream.pop(stream_id, None)
         self._blocked_stream_map.pop(stream_id, None)
@@ -521,15 +574,17 @@ class H3Connection:
                 f"Critical stream {stream_id} stop-sending by peer"
             )
 
+        if stream_id in self._cancelled_streams:
+            # Our side of the stream is already reset by cancel_stream().
+            return []
+
+        # STOP_SENDING only concerns our sending side: a header block the
+        # peer sent on this stream, even a blocked one, is still delivered.
         stream = self._stream.get(stream_id)
         if stream is not None:
             stream.sending_ended = True
             if stream.is_ended():
                 self._stream.pop(stream_id, None)
-        # The blocked-stream map references this stream by id; drop it so
-        # H3 does not retain state for a stream the application is no
-        # longer expected to write to.
-        self._blocked_stream_map.pop(stream_id, None)
 
         return [H3StopSending(stream_id=stream_id, error_code=error_code)]
 
@@ -764,6 +819,32 @@ class H3Connection:
                     stream.sending_ended = True
             self._stream[stream_id] = stream
         return stream
+
+    def _abandon_field_sections(self, stream_id: int, stream: H3Stream | None) -> None:
+        """
+        RFC 9204 2.2.2.2: a stream reset or abandoned before all its field
+        sections were processed gets a Stream Cancellation, so the peer's
+        encoder releases its dynamic table references on that stream. The
+        decoder also drops any header block still pending for it.
+        """
+        if stream is not None:
+            if stream.receiving_ended and not stream.blocked and not stream.buffer:
+                return
+            if (
+                stream.frame_type == FrameType.WEBTRANSPORT_STREAM
+                and stream.session_id is not None
+            ):
+                return
+        # Of the unidirectional streams, only push streams carry field sections.
+        if stream_is_unidirectional(stream_id) and (
+            stream is None or stream.stream_type != StreamType.PUSH
+        ):
+            return
+
+        instructions = self._decoder.cancel_stream(stream_id)
+        if instructions:
+            self._decoder_bytes_sent += len(instructions)
+            self._quic.send_stream_data(self._local_decoder_stream_id, instructions)
 
     def _maybe_cleanup_stream(self, stream: H3Stream) -> None:
         if stream.is_ended():
@@ -1035,6 +1116,13 @@ class H3Connection:
 
     def _receive_stream_data(self, event: StreamDataReceived) -> list[H3Event]:
         stream_id = event.stream_id
+
+        if stream_id in self._cancelled_streams:
+            # Never decode a cancelled stream again: a Section Acknowledgment
+            # after its Stream Cancellation is a QPACK_DECODER_STREAM_ERROR.
+            if event.end_stream:
+                self._cancelled_streams.discard(stream_id)
+            return []
 
         stream = self._get_or_create_stream(stream_id)
         if stream_is_unidirectional(stream_id):

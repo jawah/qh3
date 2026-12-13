@@ -3,6 +3,7 @@
 
 **Fixed**
 - QPack encoder no longer fail with large header blocks. (#175)
+- Proper cancellation exposed from ``H3Connection``.
 
 **Changed**
 - Upgraded ls-qpack to v2.7.1 through ls-qpack-rs 0.3.4
