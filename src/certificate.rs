@@ -436,7 +436,12 @@ impl ServerVerifier {
                 .iter()
                 .map(|ca| CertificateDer::from(ca.as_bytes())),
         );
-        let res = WebPkiServerVerifier::builder(Arc::new(root_cert_store)).build();
+        // aws-lc-rs is the only crypto provider qh3 supports.
+        let res = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(root_cert_store),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build();
 
         match res {
             Ok(store) => Ok(ServerVerifier { inner: store }),
